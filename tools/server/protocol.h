@@ -133,6 +133,9 @@ struct ParsedSessionInit {
     bool fc_greedy = true;          // decode_mode=greedy
     std::vector<int> non_spoken_budgets_listening;  // [45]
     std::vector<int> non_spoken_budgets_speaking;   // [25]
+    // Persistent disk KV/DeltaNet cache slot (optional; empty = default when cache dir enabled)
+    std::string cache_id;
+    bool reset_cache = false;
 };
 
 struct ParsedInput {

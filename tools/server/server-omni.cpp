@@ -589,6 +589,48 @@ int main(int argc, char ** argv) {
     //
     // Backend Protocol (WebSocket + HTTP unary)
     //
+    // POST /v1/omni/cache/clear — remove persisted KV/DeltaNet state cache slot(s)
+    svr.Post("/v1/omni/cache/clear", [&](const httplib::Request & req, httplib::Response & res) {
+        std::string cache_root = params.slot_save_path;
+        if (const char * e = std::getenv("OMNI_STATE_CACHE_DIR"); e && *e) {
+            cache_root = e;
+        }
+        if (cache_root.empty()) {
+            res_ok(res, {{"ok", true}, {"cleared", false}, {"reason", "cache_disabled"}});
+            return;
+        }
+        std::string cache_id = "default";
+        if (!req.body.empty()) {
+            try {
+                json body = json::parse(req.body);
+                if (body.contains("cache_id") && body.at("cache_id").is_string()) {
+                    cache_id = body.at("cache_id").get<std::string>();
+                }
+            } catch (...) {}
+        }
+        std::lock_guard<std::mutex> lock(state.octx_mutex);
+        std::error_code ec;
+        if (cache_id == "*") {
+            for (const auto & entry : std::filesystem::directory_iterator(cache_root, ec)) {
+                std::filesystem::remove_all(entry.path(), ec);
+            }
+            res_ok(res, {{"ok", true}, {"cleared", true}, {"cache_id", "*"}});
+            return;
+        }
+        std::string clean;
+        for (unsigned char c : cache_id) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                clean.push_back((char) c);
+            }
+        }
+        if (clean.empty()) clean = "default";
+        const auto target = std::filesystem::path(cache_root) / clean;
+        const bool existed = std::filesystem::exists(target, ec);
+        std::filesystem::remove_all(target, ec);
+        res_ok(res, {{"ok", true}, {"cleared", existed}, {"cache_id", clean}});
+    });
+
     svr.WebSocket("/backend", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
         struct WsActivityGuard {
             omni_server_state & st;
@@ -661,6 +703,15 @@ int main(int argc, char ** argv) {
     int idle_unload_seconds = params.sleep_idle_seconds;
     if (const char * env_idle = std::getenv("OMNI_IDLE_UNLOAD_SECONDS"); env_idle && *env_idle) {
         idle_unload_seconds = std::atoi(env_idle);
+    }
+    {
+        std::string cache_root = params.slot_save_path;
+        if (const char * e = std::getenv("OMNI_STATE_CACHE_DIR"); e && *e) {
+            cache_root = e;
+        }
+        if (!cache_root.empty()) {
+            LOG_INF("Omni disk state cache enabled: %s\n", cache_root.c_str());
+        }
     }
     if (idle_unload_seconds > 0) {
         LOG_INF("Omni idle unload enabled: %d seconds\n", idle_unload_seconds);

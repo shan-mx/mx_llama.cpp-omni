@@ -384,6 +384,8 @@ ParsedSessionInit parse_session_init(const json & msg) {
         out.tts_prompt_audio_b64 = extract_fc_audio_b64(p.at("tts_prompt_audio"));
     }
     out.generate_audio = json_bool(p, "generate_audio", out.use_tts);
+    out.cache_id = json_str(p, "cache_id");
+    out.reset_cache = json_bool(p, "reset_cache", false);
 
     if (out.fc_duplex) {
         // v3 prepare fields are rejected by the SDK runtime; fail loudly instead

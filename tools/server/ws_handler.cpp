@@ -1740,6 +1740,55 @@ struct WsConnectionGuard {
 // Main WS handler
 // ============================================================================
 
+static std::string omni_resolve_state_cache_dir(const common_params & params) {
+    if (const char * e = std::getenv("OMNI_STATE_CACHE_DIR"); e && *e) {
+        return std::string(e);
+    }
+    return params.slot_save_path;
+}
+
+static std::string omni_sanitize_cache_id(const std::string & raw) {
+    if (raw == "none" || raw == "off") {
+        return "";
+    }
+    std::string src = raw.empty() ? "default" : raw;
+    std::string out;
+    out.reserve(src.size());
+    for (unsigned char c : src) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back((char) c);
+        }
+    }
+    return out.empty() ? "default" : out;
+}
+
+static std::string omni_compute_cache_key(const common_params & params, const ParsedSessionInit & init) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const std::string & v) {
+        for (unsigned char c : v) {
+            h ^= (uint64_t) c;
+            h *= 10995981039346656037ULL ^ 0ULL; // keep standard FNV prime below
+        }
+    };
+    (void) mix;
+    // Standard 64-bit FNV-1a
+    h = 14695981039346656037ULL;
+    auto fnv = [&](const std::string & v) {
+        for (unsigned char c : v) {
+            h ^= (uint64_t) c;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffULL;
+        h *= 1099511628211ULL;
+    };
+    fnv(params.model.path);
+    fnv(init.system.is_null() ? "" : init.system.dump());
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long) h);
+    return std::string(buf);
+}
+
 void handle_ws_backend(httplib::ws::WebSocket & ws,
                         SessionManager & session_mgr,
                         common_params & params_base,
@@ -1938,6 +1987,18 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
 
     // Full-duplex requires index=0 prefill before the first frame. This
     // initializes the system prompt and starts the duplex encoder/LLM pipeline.
+    std::string state_cache_slot_dir;
+    std::string state_cache_key;
+    if (parsed_init.fc_duplex) {
+        const std::string cache_root = omni_resolve_state_cache_dir(params_base);
+        if (!cache_root.empty()) {
+            const std::string slot = omni_sanitize_cache_id(parsed_init.cache_id);
+            if (!slot.empty()) {
+                state_cache_slot_dir = (fs::path(cache_root) / slot).string();
+                state_cache_key = omni_compute_cache_key(params_base, parsed_init);
+            }
+        }
+    }
     double init_prefill_ms = 0.0;
     const auto t_voice_prefill = std::chrono::steady_clock::now();
     if (parsed_init.mode == "full_duplex" || !parsed_init.ref_audio_b64.empty()) {
@@ -2005,7 +2066,20 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             return;
         }
         std::lock_guard<std::mutex> lock(octx_mutex);
-        if (!stream_prefill(octx, voice_wav, /*img*/"", /*index*/0)) {
+        bool restored_from_cache = false;
+        if (parsed_init.fc_duplex && !state_cache_slot_dir.empty()) {
+            if (parsed_init.reset_cache) {
+                std::error_code ec;
+                fs::remove_all(state_cache_slot_dir, ec);
+                LOG_INF("WS /backend: cleared state cache slot %s (reset_cache=true)\n", state_cache_slot_dir.c_str());
+            } else {
+                restored_from_cache = omni_fc_state_load(octx, state_cache_slot_dir, state_cache_key);
+                if (restored_from_cache) {
+                    LOG_INF("WS /backend: restored O5 FC state cache from %s\n", state_cache_slot_dir.c_str());
+                }
+            }
+        }
+        if (!restored_from_cache && !stream_prefill(octx, voice_wav, /*img*/"", /*index*/0)) {
             LOG_ERR("WS /backend: voice prefill failed\n");
             if (!voice_wav.empty()) fs::remove(voice_wav);
             omni_abort_audio(octx);
@@ -2997,6 +3071,11 @@ cleanup:
     // written after session.closed.
     if (fc_writer) {
         fc_writer->stop();
+    }
+    // Persist O5 FC KV + DeltaNet state cache before release_session clears KV.
+    if (parsed_init.fc_duplex && !state_cache_slot_dir.empty() && octx) {
+        std::lock_guard<std::mutex> lock(octx_mutex);
+        omni_fc_state_save(octx, state_cache_slot_dir, state_cache_key);
     }
     // Send session.closed (best-effort)
     send_state->send_terminal(make_session_closed(session_id, close_reason));

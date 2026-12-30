@@ -1237,6 +1237,10 @@ void sliding_window_mark_generation_end(struct omni_context * ctx_omni);
 bool omni_o5_window_mode_parse(const std::string & name, O5WindowMode * mode);
 bool omni_o5_window_configure(struct omni_context * ctx_omni, const O5WindowConfig & cfg);
 
+// Persistent disk KV + DeltaNet + FC/kv_surgery state cache for O5 FC sessions.
+bool omni_fc_state_save(struct omni_context * ctx_omni, const std::string & slot_dir, const std::string & cache_key);
+bool omni_fc_state_load(struct omni_context * ctx_omni, const std::string & slot_dir, const std::string & expected_cache_key);
+
 
 bool sliding_window_enforce(struct omni_context * ctx_omni);
 bool sliding_window_drop_tokens_from_cache(struct omni_context * ctx_omni, int length);

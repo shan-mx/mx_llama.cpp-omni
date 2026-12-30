@@ -23,6 +23,9 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include <optional>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <cctype>
 
 // kv_surgery canvas realign reads the full-attention cache (collect_seq_thw /
@@ -14948,6 +14951,392 @@ static bool duplex_submit_non_spoken_decode(omni_context * ctx_omni,
 // ===== END DUPLEX PIPELINE ==================================================
 // ============================================================================
 
+static void omni_o5_configure_window_from_env(struct omni_context * ctx_omni) {
+    if (!ctx_omni || !ctx_omni->duplex_mode || ctx_omni->version != omni::OmniVersion::O5) {
+        return;
+    }
+    O5WindowConfig wc;
+    const char * mode_env = std::getenv("OMNI_O5_WINDOW_MODE");
+    if (mode_env && *mode_env) {
+        O5WindowMode m;
+        if (omni_o5_window_mode_parse(mode_env, &m)) {
+            wc.mode = m;
+        } else {
+            LOG_WRN("omni: unknown OMNI_O5_WINDOW_MODE='%s', keeping capacity\n", mode_env);
+        }
+    }
+    auto env_int = [](const char * key, int def) {
+        const char * s = std::getenv(key);
+        if (!s || !*s) return def;
+        return std::atoi(s);
+    };
+    wc.basic_window_high_tokens    = env_int("OMNI_O5_BASIC_HIGH", wc.basic_window_high_tokens);
+    wc.basic_window_low_tokens     = env_int("OMNI_O5_BASIC_LOW", wc.basic_window_low_tokens);
+    wc.context_max_units           = env_int("OMNI_O5_CONTEXT_MAX_UNITS", wc.context_max_units);
+    wc.context_previous_max_tokens = env_int("OMNI_O5_CONTEXT_PREV_MAX", wc.context_previous_max_tokens);
+    wc.text_sink                   = env_int("OMNI_O5_TEXT_SINK", wc.text_sink);
+    wc.text_sliding_window         = env_int("OMNI_O5_TEXT_WINDOW", wc.text_sliding_window);
+    wc.kv_surgery_batch_units      = env_int("OMNI_O5_BATCH_UNITS", wc.kv_surgery_batch_units);
+    wc.context_max_tokens          = env_int("OMNI_O5_CONTEXT_MAX_TOKENS", wc.context_max_tokens);
+    wc.context_low_tokens          = env_int("OMNI_O5_CONTEXT_LOW_TOKENS", wc.context_low_tokens);
+    const O5WindowOverrides & ov = ctx_omni->o5_window_overrides;
+    if (ov.any) {
+        if (ov.set_mode)                            wc.mode = ov.mode;
+        if (ov.set_basic_window_high_tokens)        wc.basic_window_high_tokens = ov.basic_window_high_tokens;
+        if (ov.set_basic_window_low_tokens)         wc.basic_window_low_tokens = ov.basic_window_low_tokens;
+        if (ov.set_context_max_units)               wc.context_max_units = ov.context_max_units;
+        if (ov.set_context_previous_max_tokens)     wc.context_previous_max_tokens = ov.context_previous_max_tokens;
+        if (ov.set_text_sink)                       wc.text_sink = ov.text_sink;
+        if (ov.set_text_sliding_window)             wc.text_sliding_window = ov.text_sliding_window;
+        if (ov.set_kv_surgery_batch_units)          wc.kv_surgery_batch_units = ov.kv_surgery_batch_units;
+        if (ov.set_context_max_tokens)              wc.context_max_tokens = ov.context_max_tokens;
+        if (ov.set_context_low_tokens)              wc.context_low_tokens = ov.context_low_tokens;
+    }
+    omni_o5_window_configure(ctx_omni, wc);
+}
+
+static void omni_start_duplex_runtime_threads(struct omni_context * ctx_omni) {
+    if (!ctx_omni || !ctx_omni->async) return;
+    if (ctx_omni->duplex_mode) {
+        duplex_start_threads(ctx_omni, ctx_omni->params);
+    } else if (!ctx_omni->llm_thread.joinable()) {
+        ctx_omni->llm_thread_running = true;
+        ctx_omni->llm_thread = std::thread(llm_thread_func, ctx_omni, ctx_omni->params);
+    }
+    if (ctx_omni->use_tts && !ctx_omni->tts_thread.joinable()) {
+        ctx_omni->tts_thread_running = true;
+        if (ctx_omni->duplex_mode) {
+            ctx_omni->tts_thread = std::thread(ctx_omni->version == omni::OmniVersion::O5
+                                                   ? tts_thread_func_duplex_o5 : tts_thread_func_duplex,
+                                               ctx_omni, ctx_omni->params);
+        } else {
+            ctx_omni->tts_thread = std::thread(tts_thread_func, ctx_omni, ctx_omni->params);
+        }
+    }
+    if (ctx_omni->use_tts && ctx_omni->t2w_thread_info && !ctx_omni->t2w_thread.joinable()) {
+        ctx_omni->t2w_thread_running = true;
+        ctx_omni->t2w_thread = std::thread(t2w_thread_func, ctx_omni, ctx_omni->params);
+    }
+}
+
+bool omni_fc_state_save(struct omni_context * ctx_omni, const std::string & slot_dir, const std::string & cache_key) {
+    if (!ctx_omni || ctx_omni->version != omni::OmniVersion::O5 || !ctx_omni->fc_mode || !ctx_omni->ctx_llama) {
+        return false;
+    }
+    if (ctx_omni->llm_fail_reason.load() != nullptr || !ctx_omni->fc_protocol_error.empty()) {
+        LOG_WRN("[state-cache] skip save: session ended with error\n");
+        return false;
+    }
+    if (!ctx_omni->system_prompt_initialized || ctx_omni->n_past <= ctx_omni->n_keep) {
+        return false;
+    }
+
+    // Stop duplex worker threads cleanly so no in-flight decode touches ctx_llama.
+    duplex_stop_threads(ctx_omni);
+
+    if (!ctx_omni->fc_fsm || !fc_sync_history(ctx_omni)) {
+        LOG_WRN("[state-cache] skip save: fc_fsm sync failed\n");
+        return false;
+    }
+    const auto snap = ctx_omni->fc_fsm->snapshot();
+    if (snap.phase != omni::fc::Phase::BetweenUnits) {
+        LOG_WRN("[state-cache] skip save: not at BetweenUnits boundary (phase=%d)\n", (int) snap.phase);
+        return false;
+    }
+    if (ctx_omni->fc_ns_block != omni_context::FcBlock::None) {
+        LOG_WRN("[state-cache] skip save: open non-spoken block\n");
+        return false;
+    }
+
+    // Flush any deferred closing tokens (Cut 2) into ctx_llama before serializing KV.
+    if (ctx_omni->duplex && !ctx_omni->duplex->deferred_tokens.empty()) {
+        std::vector<llama_token> deferred = std::move(ctx_omni->duplex->deferred_tokens);
+        ctx_omni->duplex->deferred_tokens.clear();
+        ctx_omni->n_past -= (int) deferred.size();
+        std::vector<int8_t> outputs(deferred.size(), 0);
+        if (!eval_tokens(ctx_omni, ctx_omni->params, deferred, ctx_omni->params->n_batch,
+                         &ctx_omni->n_past, false, outputs.data())) {
+            LOG_ERR("[state-cache] failed to flush deferred tokens before save\n");
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(slot_dir, ec);
+    if (ec) {
+        LOG_ERR("[state-cache] failed to create dir %s: %s\n", slot_dir.c_str(), ec.message().c_str());
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string kv_tmp   = slot_dir + "/kv.bin.tmp";
+    const std::string kv_path  = slot_dir + "/kv.bin";
+    const std::string meta_tmp = slot_dir + "/meta.json.tmp";
+    const std::string meta_path = slot_dir + "/meta.json";
+
+    const size_t n_written = llama_state_seq_save_file(ctx_omni->ctx_llama, kv_tmp.c_str(), 0, nullptr, 0);
+    if (n_written == 0) {
+        LOG_ERR("[state-cache] llama_state_seq_save_file failed for %s\n", kv_tmp.c_str());
+        std::filesystem::remove(kv_tmp, ec);
+        return false;
+    }
+
+    nlohmann::json j;
+    j["version"]         = 1;
+    j["cache_key"]       = cache_key;
+    j["n_ctx"]           = ctx_omni->n_ctx_llm;
+    j["n_past"]          = ctx_omni->n_past;
+    j["n_keep"]          = ctx_omni->n_keep;
+    j["position_offset"] = ctx_omni->position_offset;
+    j["kv_dropped_pos"]  = ctx_omni->kv_dropped_pos;
+    {
+        nlohmann::json extra = nlohmann::json::array();
+        for (const auto & e : ctx_omni->kv_extra_cells) {
+            extra.push_back({e.first, e.second});
+        }
+        j["kv_extra_cells"] = std::move(extra);
+    }
+    j["fc_history"]    = ctx_omni->fc_history;
+    j["fc_unit_index"] = ctx_omni->fc_unit_index;
+
+    {
+        const auto & w = ctx_omni->o5_window;
+        nlohmann::json jw;
+        jw["mode"]          = o5_window_mode_name(w.cfg.mode);
+        jw["next_p0"]       = w.next_p0;
+        jw["prefix_end"]    = w.prefix_end;
+        jw["suffix_text"]   = w.suffix_text;
+        jw["suffix_len"]    = w.suffix_len;
+        jw["prev_len"]      = w.prev_len;
+        jw["prev_tokens"]   = w.prev_tokens;
+        jw["has_previous"]  = w.has_previous;
+        jw["events"]        = w.events;
+        jw["dropped_units"] = w.dropped_units;
+        nlohmann::json junits = nlohmann::json::array();
+        for (const auto & u : w.units) {
+            junits.push_back({
+                {"p0", u.p0}, {"p1", u.p1}, {"cells", u.cells},
+                {"gen_p0", u.gen_p0}, {"gen_p1", u.gen_p1},
+                {"is_listen", u.is_listen}, {"gen_tokens", u.gen_tokens}
+            });
+        }
+        jw["units"] = std::move(junits);
+        j["o5_window"] = std::move(jw);
+    }
+
+    j["canvas_track_enabled"] = ctx_omni->canvas_track_enabled;
+    j["canvas_prefix_pos"]    = ctx_omni->canvas_prefix_pos;
+    j["canvas_stream_pos"]    = ctx_omni->canvas_stream_pos;
+    {
+        nlohmann::json jfeeds = nlohmann::json::array();
+        for (const auto & f : ctx_omni->canvas_feeds) {
+            jfeeds.push_back({
+                {"t", f.t}, {"h", f.h}, {"w", f.w},
+                {"spec", {
+                    {"thumb_tokens", f.spec.thumb_tokens}, {"thumb_h", f.spec.thumb_h}, {"thumb_w", f.spec.thumb_w},
+                    {"rows", f.spec.rows}, {"cols", f.spec.cols},
+                    {"slice_tokens", f.spec.slice_tokens}, {"slice_h", f.spec.slice_h}, {"slice_w", f.spec.slice_w},
+                    {"row_sep_len", f.spec.row_sep_len}, {"valid", f.spec.valid}
+                }}
+            });
+        }
+        j["canvas_feeds"] = std::move(jfeeds);
+    }
+
+    {
+        std::ofstream ofs(meta_tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            LOG_ERR("[state-cache] failed to open %s for write\n", meta_tmp.c_str());
+            std::filesystem::remove(kv_tmp, ec);
+            return false;
+        }
+        ofs << j.dump();
+        ofs.flush();
+        if (!ofs.good()) {
+            LOG_ERR("[state-cache] failed writing %s\n", meta_tmp.c_str());
+            std::filesystem::remove(kv_tmp, ec);
+            std::filesystem::remove(meta_tmp, ec);
+            return false;
+        }
+    }
+
+    std::filesystem::rename(kv_tmp, kv_path, ec);
+    if (ec) {
+        LOG_ERR("[state-cache] rename %s failed: %s\n", kv_path.c_str(), ec.message().c_str());
+        return false;
+    }
+    std::filesystem::rename(meta_tmp, meta_path, ec);
+    if (ec) {
+        LOG_ERR("[state-cache] rename %s failed: %s\n", meta_path.c_str(), ec.message().c_str());
+        return false;
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    print_with_timestamp("[state-cache] saved %s (%.1f MiB KV, n_past=%d, units=%zu, fc_history=%zu) in %.1f ms\n",
+                         slot_dir.c_str(), (double) n_written / (1024.0 * 1024.0),
+                         ctx_omni->n_past, ctx_omni->o5_window.units.size(), ctx_omni->fc_history.size(), ms);
+    return true;
+}
+
+bool omni_fc_state_load(struct omni_context * ctx_omni, const std::string & slot_dir, const std::string & expected_cache_key) {
+    if (!ctx_omni || ctx_omni->version != omni::OmniVersion::O5 || !ctx_omni->fc_mode || !ctx_omni->ctx_llama) {
+        return false;
+    }
+    const std::string kv_path   = slot_dir + "/kv.bin";
+    const std::string meta_path = slot_dir + "/meta.json";
+    if (!std::filesystem::exists(kv_path) || !std::filesystem::exists(meta_path)) {
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    nlohmann::json j;
+    try {
+        std::ifstream ifs(meta_path, std::ios::binary);
+        if (!ifs) return false;
+        ifs >> j;
+    } catch (const std::exception & e) {
+        LOG_WRN("[state-cache] invalid meta.json in %s: %s\n", slot_dir.c_str(), e.what());
+        return false;
+    }
+
+    if (j.value("version", 0) != 1 ||
+        j.value("cache_key", std::string{}) != expected_cache_key ||
+        j.value("n_ctx", 0) != ctx_omni->n_ctx_llm) {
+        LOG_INF("[state-cache] cache miss in %s (key or n_ctx changed)\n", slot_dir.c_str());
+        return false;
+    }
+
+    omni_o5_configure_window_from_env(ctx_omni);
+    if (j.contains("o5_window") && j["o5_window"].is_object()) {
+        const std::string saved_mode = j["o5_window"].value("mode", std::string{});
+        const std::string curr_mode  = o5_window_mode_name(ctx_omni->o5_window.cfg.mode);
+        if (!saved_mode.empty() && saved_mode != curr_mode) {
+            LOG_INF("[state-cache] cache miss in %s (window mode %s != %s)\n",
+                    slot_dir.c_str(), saved_mode.c_str(), curr_mode.c_str());
+            return false;
+        }
+    }
+
+    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
+    if (!mem) return false;
+    llama_memory_seq_rm(mem, 0, -1, -1);
+
+    llama_token dummy_tok = 0;
+    size_t dummy_n_toks = 0;
+    const size_t n_read = llama_state_seq_load_file(ctx_omni->ctx_llama, kv_path.c_str(), 0, &dummy_tok, 0, &dummy_n_toks);
+    if (n_read == 0) {
+        LOG_WRN("[state-cache] llama_state_seq_load_file failed for %s; falling back to fresh prefill\n", kv_path.c_str());
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        return false;
+    }
+
+    try {
+        ctx_omni->n_past          = j.at("n_past").get<int>();
+        ctx_omni->n_keep          = j.at("n_keep").get<int>();
+        ctx_omni->position_offset = j.value("position_offset", 0);
+        ctx_omni->kv_dropped_pos  = j.value("kv_dropped_pos", 0);
+        ctx_omni->kv_extra_cells.clear();
+        if (j.contains("kv_extra_cells") && j["kv_extra_cells"].is_array()) {
+            for (const auto & e : j["kv_extra_cells"]) {
+                ctx_omni->kv_extra_cells.emplace_back(e.at(0).get<int>(), e.at(1).get<int>());
+            }
+        }
+        ctx_omni->fc_history    = j.at("fc_history").get<std::vector<int32_t>>();
+        ctx_omni->fc_unit_index = j.value("fc_unit_index", -1);
+
+        if (j.contains("o5_window") && j["o5_window"].is_object()) {
+            const auto & jw = j["o5_window"];
+            auto & w = ctx_omni->o5_window;
+            w.units.clear();
+            if (jw.contains("units") && jw["units"].is_array()) {
+                for (const auto & ju : jw["units"]) {
+                    O5WindowUnit u;
+                    u.p0         = ju.value("p0", 0);
+                    u.p1         = ju.value("p1", 0);
+                    u.cells      = ju.value("cells", 0);
+                    u.gen_p0     = ju.value("gen_p0", -1);
+                    u.gen_p1     = ju.value("gen_p1", -1);
+                    u.is_listen  = ju.value("is_listen", false);
+                    u.gen_tokens = ju.value("gen_tokens", std::vector<llama_token>{});
+                    w.units.push_back(std::move(u));
+                }
+            }
+            w.next_p0       = jw.value("next_p0", -1);
+            w.gen_p0        = -1;
+            w.gen_p1        = -1;
+            w.gen_tokens.clear();
+            w.prefix_end    = jw.value("prefix_end", -1);
+            w.suffix_text   = jw.value("suffix_text", std::string{});
+            w.suffix_len    = jw.value("suffix_len", 0);
+            w.prev_len      = jw.value("prev_len", 0);
+            w.prev_tokens   = jw.value("prev_tokens", std::vector<llama_token>{});
+            w.has_previous  = jw.value("has_previous", false);
+            w.events        = jw.value("events", 0);
+            w.dropped_units = jw.value("dropped_units", 0);
+        }
+
+        ctx_omni->canvas_track_enabled = j.value("canvas_track_enabled", false);
+        ctx_omni->canvas_prefix_pos    = j.value("canvas_prefix_pos", -1);
+        ctx_omni->canvas_stream_pos    = j.value("canvas_stream_pos", 0);
+        ctx_omni->canvas_feeds.clear();
+        if (j.contains("canvas_feeds") && j["canvas_feeds"].is_array()) {
+            for (const auto & jf : j["canvas_feeds"]) {
+                OmniCanvasFeed f;
+                f.t = jf.value("t", std::vector<llama_pos>{});
+                f.h = jf.value("h", std::vector<llama_pos>{});
+                f.w = jf.value("w", std::vector<llama_pos>{});
+                if (jf.contains("spec") && jf["spec"].is_object()) {
+                    const auto & js = jf["spec"];
+                    f.spec.thumb_tokens = js.value("thumb_tokens", 0);
+                    f.spec.thumb_h      = js.value("thumb_h", 0);
+                    f.spec.thumb_w      = js.value("thumb_w", 0);
+                    f.spec.rows         = js.value("rows", 0);
+                    f.spec.cols         = js.value("cols", 0);
+                    f.spec.slice_tokens = js.value("slice_tokens", 0);
+                    f.spec.slice_h      = js.value("slice_h", 0);
+                    f.spec.slice_w      = js.value("slice_w", 0);
+                    f.spec.row_sep_len  = js.value("row_sep_len", 1);
+                    f.spec.valid        = js.value("valid", false);
+                }
+                ctx_omni->canvas_feeds.push_back(std::move(f));
+            }
+        }
+    } catch (const std::exception & e) {
+        LOG_WRN("[state-cache] failed parsing metadata in %s: %s\n", slot_dir.c_str(), e.what());
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        return false;
+    }
+
+    if (!ctx_omni->fc_fsm || !fc_sync_history(ctx_omni) ||
+        ctx_omni->fc_fsm->snapshot().phase != omni::fc::Phase::BetweenUnits) {
+        LOG_WRN("[state-cache] restored fc_history failed FSM validation; falling back to fresh prefill\n");
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        ctx_omni->fc_history.clear();
+        ctx_omni->n_past = 0;
+        ctx_omni->n_keep = 0;
+        return false;
+    }
+
+    ctx_omni->fc_turn_active            = false;
+    ctx_omni->fc_unit_turn_start        = false;
+    ctx_omni->fc_non_spoken_slot_open   = false;
+    ctx_omni->fc_ns_block               = omni_context::FcBlock::None;
+    ctx_omni->system_prompt_initialized = true;
+    ctx_omni->llm_fail_reason.store(nullptr);
+
+    if (ctx_omni->ctx_audio) {
+        audition_whisper_clear_kv_cache(ctx_omni->ctx_audio);
+    }
+
+    omni_start_duplex_runtime_threads(ctx_omni);
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    print_with_timestamp("[state-cache] restored %s (%.1f MiB KV, n_past=%d, units=%zu, fc_history=%zu) in %.1f ms\n",
+                         slot_dir.c_str(), (double) n_read / (1024.0 * 1024.0),
+                         ctx_omni->n_past, ctx_omni->o5_window.units.size(), ctx_omni->fc_history.size(), ms);
+    return true;
+}
+
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
 
     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
@@ -15270,48 +15659,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         
         sliding_window_register_system_prompt(ctx_omni);
 
-        if (ctx_omni->duplex_mode && ctx_omni->version == omni::OmniVersion::O5) {
-            O5WindowConfig wc;
-            const char * mode_env = std::getenv("OMNI_O5_WINDOW_MODE");
-            if (mode_env && *mode_env) {
-                O5WindowMode m;
-                if (omni_o5_window_mode_parse(mode_env, &m)) {
-                    wc.mode = m;
-                } else {
-                    LOG_WRN("omni: unknown OMNI_O5_WINDOW_MODE='%s', keeping capacity\n", mode_env);
-                }
-            }
-            auto env_int = [](const char * key, int def) {
-                const char * s = std::getenv(key);
-                if (!s || !*s) return def;
-                const int v = std::atoi(s);
-                return v;
-            };
-            wc.basic_window_high_tokens    = env_int("OMNI_O5_BASIC_HIGH", wc.basic_window_high_tokens);
-            wc.basic_window_low_tokens     = env_int("OMNI_O5_BASIC_LOW", wc.basic_window_low_tokens);
-            wc.context_max_units           = env_int("OMNI_O5_CONTEXT_MAX_UNITS", wc.context_max_units);
-            wc.context_previous_max_tokens = env_int("OMNI_O5_CONTEXT_PREV_MAX", wc.context_previous_max_tokens);
-            wc.text_sink                   = env_int("OMNI_O5_TEXT_SINK", wc.text_sink);
-            wc.text_sliding_window         = env_int("OMNI_O5_TEXT_WINDOW", wc.text_sliding_window);
-            wc.kv_surgery_batch_units      = env_int("OMNI_O5_BATCH_UNITS", wc.kv_surgery_batch_units);
-            wc.context_max_tokens          = env_int("OMNI_O5_CONTEXT_MAX_TOKENS", wc.context_max_tokens);
-            wc.context_low_tokens          = env_int("OMNI_O5_CONTEXT_LOW_TOKENS", wc.context_low_tokens);
-            // Session-init window keys win over the process defaults above.
-            const O5WindowOverrides & ov = ctx_omni->o5_window_overrides;
-            if (ov.any) {
-                if (ov.set_mode)                            wc.mode = ov.mode;
-                if (ov.set_basic_window_high_tokens)        wc.basic_window_high_tokens = ov.basic_window_high_tokens;
-                if (ov.set_basic_window_low_tokens)         wc.basic_window_low_tokens = ov.basic_window_low_tokens;
-                if (ov.set_context_max_units)               wc.context_max_units = ov.context_max_units;
-                if (ov.set_context_previous_max_tokens)     wc.context_previous_max_tokens = ov.context_previous_max_tokens;
-                if (ov.set_text_sink)                       wc.text_sink = ov.text_sink;
-                if (ov.set_text_sliding_window)             wc.text_sliding_window = ov.text_sliding_window;
-                if (ov.set_kv_surgery_batch_units)          wc.kv_surgery_batch_units = ov.kv_surgery_batch_units;
-                if (ov.set_context_max_tokens)              wc.context_max_tokens = ov.context_max_tokens;
-                if (ov.set_context_low_tokens)              wc.context_low_tokens = ov.context_low_tokens;
-            }
-            omni_o5_window_configure(ctx_omni, wc);
-        }
+        omni_o5_configure_window_from_env(ctx_omni);
 
         print_with_timestamp("n_past = %d\n", ctx_omni->n_past);
         
