@@ -12498,13 +12498,25 @@ static bool duplex_init_emb_cache(omni_context * ctx_omni) {
 
     // Closing/deferred tokens are fed by id in the next fused prefill; cache their rows now.
     {
-        const llama_token closing_ids[] = {
+        std::vector<llama_token> closing_ids = {
             ctx_omni->special_token_listen,
             ctx_omni->special_token_chunk_eos,
             ctx_omni->special_token_chunk_tts_eos,
             ctx_omni->special_token_ai_spoken_slot_end,
             ctx_omni->special_token_unit_end,
         };
+        if (ctx_omni->fc_mode) {
+            for (omni::fc::Sym sym : {
+                omni::fc::Sym::NoAction,
+                omni::fc::Sym::NonSpokenEos,
+                omni::fc::Sym::NonSpokenBudgetReached,
+                omni::fc::Sym::AiNonSpokenSlotEnd,
+                omni::fc::Sym::UnitEnd,
+            }) {
+                const int32_t fid = omni::fc::token_id(ctx_omni->fc_token_ids, sym);
+                if (fid >= 0) closing_ids.push_back(fid);
+            }
+        }
         for (llama_token id : closing_ids) {
             if (id < 0 || (int64_t)id >= vocab) continue;
             if (cache.token_emb.count(id)) continue;
@@ -13258,7 +13270,8 @@ static bool fc_next_token(omni_context * ctx_omni, common_params * params,
 }
 
 static bool fc_close_spoken_tail(omni_context * ctx_omni, common_params * params,
-                                 bool turn_eos_sampled, bool & turn_eos_added) {
+                                 bool turn_eos_sampled, bool & turn_eos_added,
+                                 std::vector<llama_token> * batch_out = nullptr) {
     turn_eos_added = false;
     if (!fc_sync_history(ctx_omni)) {
         return false;
@@ -13272,7 +13285,9 @@ static bool fc_close_spoken_tail(omni_context * ctx_omni, common_params * params
                                   /*model_side=*/false);
             return false;
         }
-        if (!eval_tokens(ctx_omni, params, {id}, params->n_batch, &ctx_omni->n_past)) {
+        if (batch_out) {
+            batch_out->push_back(id);
+        } else if (!eval_tokens(ctx_omni, params, {id}, params->n_batch, &ctx_omni->n_past)) {
             o5_decode_failed(ctx_omni);
             return false;
         }
@@ -13328,6 +13343,7 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
     bool turn_eos    = false;
     bool pad         = false;
     bool terminated  = false;
+    std::vector<llama_token> tail_batch;
 
     // start this unit's generated span; clear half-done state from a failed prior unit
     o5_window_reset_gen(ctx_omni);
@@ -13351,12 +13367,18 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
         turn_eos    |= symbol == omni::fc::Sym::SpokenTurnEos;
         pad         |= symbol == omni::fc::Sym::TtsPad;
 
+        const bool is_term = (symbol == omni::fc::Sym::Listen ||
+                              symbol == omni::fc::Sym::SpokenSlotEos ||
+                              symbol == omni::fc::Sym::SpokenTurnEos);
+
         // HF collects: (is_speaking and not is_special) or tts_pad or turn_eos.
         const bool collect =
             want_audio && ((is_speaking && symbol == omni::fc::Sym::Ordinary) ||
                            symbol == omni::fc::Sym::TtsPad ||
                            symbol == omni::fc::Sym::SpokenTurnEos);
-        if (collect) {
+        if (is_term && !collect) {
+            tail_batch.push_back(id);
+        } else if (collect) {
             float * hidden = nullptr;
             if (!eval_id_with_hidden(ctx_omni, params, id, &ctx_omni->n_past, hidden)) {
                 o5_decode_failed(ctx_omni);
@@ -13380,9 +13402,7 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
             text_ids.push_back(id);
         }
 
-        if (symbol == omni::fc::Sym::Listen ||
-            symbol == omni::fc::Sym::SpokenSlotEos ||
-            symbol == omni::fc::Sym::SpokenTurnEos) {
+        if (is_term) {
             terminated = true;
             break;
         }
@@ -13398,16 +13418,12 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
 
     bool turn_eos_added = false;
     if (!terminated) {
-        // Python: the model spoke too long; the runtime appends
-        // <|spoken_slot_eos|> (or closes the turn first) before </ai_spoken_slot>.
         LOG_WRN("O5 FC: spoken slot hit max_spoken_tokens=%d, closing the slot\n", max_new);
-        if (!fc_close_spoken_tail(ctx_omni, params, turn_eos, turn_eos_added)) {
+        if (!fc_close_spoken_tail(ctx_omni, params, turn_eos, turn_eos_added, &tail_batch)) {
             return false;
         }
     } else if (turn_eos) {
-        // turn_eos terminates the slot, but the protocol still needs the
-        // enclosing <|spoken_slot_eos|>.
-        if (!fc_close_spoken_tail(ctx_omni, params, /*turn_eos_sampled*/ true, turn_eos_added)) {
+        if (!fc_close_spoken_tail(ctx_omni, params, /*turn_eos_sampled*/ true, turn_eos_added, &tail_batch)) {
             return false;
         }
     }
@@ -13420,11 +13436,38 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
     }
     ctx_omni->fc_unit_speaking = is_speaking || pad;
 
-    if (!duplex_close_spoken_slot(ctx_omni, params)) {
-        return false;
-    }
-    if (!fc_open_non_spoken_slot(ctx_omni, params)) {
-        return false;
+    {
+        const llama_token spoken_end = duplex_take_spoken_slot_end(ctx_omni);
+        if (spoken_end >= 0) {
+            const int32_t end_id = omni::fc::token_id(ctx_omni->fc_token_ids, omni::fc::Sym::AiSpokenSlotEnd);
+            if (end_id < 0) {
+                fc_set_protocol_error(ctx_omni, "unresolved_protocol_token", "unresolved </ai_spoken_slot>", false);
+                return false;
+            }
+            tail_batch.push_back(end_id);
+            ctx_omni->fc_history.push_back(end_id);
+        }
+        if (!ctx_omni->fc_non_spoken_slot_open.load(std::memory_order_acquire)) {
+            const int32_t ns_id = omni::fc::token_id(ctx_omni->fc_token_ids, omni::fc::Sym::AiNonSpokenSlotStart);
+            if (ns_id < 0) {
+                fc_set_protocol_error(ctx_omni, "unresolved_protocol_token", "unresolved <ai_non_spoken_slot>", false);
+                return false;
+            }
+            ctx_omni->fc_non_spoken_slot_open.store(true, std::memory_order_release);
+            tail_batch.push_back(ns_id);
+            ctx_omni->fc_history.push_back(ns_id);
+        }
+        if (!tail_batch.empty()) {
+            std::vector<int8_t> outputs(tail_batch.size(), 0);
+            outputs.back() = 1;
+            if (!eval_tokens(ctx_omni, params, tail_batch, params->n_batch, &ctx_omni->n_past, false, outputs.data())) {
+                o5_decode_failed(ctx_omni);
+                return false;
+            }
+        }
+        if (!fc_sync_history(ctx_omni)) {
+            return false;
+        }
     }
 
     std::string text;
@@ -13669,6 +13712,7 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
                                                       ctx_omni->fc_unit_speaking);
     int used = 0;
     std::string close_reason;
+    std::vector<llama_token> close_batch;
 
     while (true) {
         if (ctx_omni->break_event.load() || ctx_omni->session_stop_event.load()) {
@@ -13677,21 +13721,17 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         if (!ctx_omni->fc_protocol_error.empty()) {
             return false;
         }
-        // Infrastructure guard for budget=-1 (unlimited) sessions.
-        if (used >= 4096) {
-            LOG_WRN("O5 FC: non-spoken infrastructure limit (4096 steps) reached, closing the slot\n");
-            if (!fc_feed_framework_token(ctx_omni, params,
-                                         omni::fc::Sym::NonSpokenBudgetReached)) {
+        if (used >= 4096 || (budget >= 0 && used >= budget)) {
+            if (used >= 4096) {
+                LOG_WRN("O5 FC: non-spoken infrastructure limit (4096 steps) reached, closing the slot\n");
+            }
+            const int32_t bid = omni::fc::token_id(ctx_omni->fc_token_ids, omni::fc::Sym::NonSpokenBudgetReached);
+            if (bid < 0) {
+                fc_set_protocol_error(ctx_omni, "unresolved_protocol_token", "unresolved NonSpokenBudgetReached", false);
                 return false;
             }
-            close_reason = "budget_reached";
-            break;
-        }
-        if (budget >= 0 && used >= budget) {
-            if (!fc_feed_framework_token(ctx_omni, params,
-                                         omni::fc::Sym::NonSpokenBudgetReached)) {
-                return false;
-            }
+            close_batch.push_back(bid);
+            ctx_omni->fc_history.push_back(bid);
             close_reason = "budget_reached";
             break;
         }
@@ -13703,7 +13743,10 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         const omni::fc::Sym symbol = omni::fc::symbol_of(
             ctx_omni->fc_token_ids, id,
             [ctx_omni](int32_t t) { return fc_symbol_is_ordinary(ctx_omni, t); });
-        if (!eval_id(ctx_omni, params, id, &ctx_omni->n_past)) {
+        const bool is_ns_term = (symbol == omni::fc::Sym::NoAction || symbol == omni::fc::Sym::NonSpokenEos);
+        if (is_ns_term) {
+            close_batch.push_back(id);
+        } else if (!eval_id(ctx_omni, params, id, &ctx_omni->n_past)) {
             LOG_ERR("O5 FC: eval failed for non-spoken token %d\n", (int) id);
             o5_decode_failed(ctx_omni);
             return false;
@@ -13742,11 +13785,56 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         fc_emit(ctx_omni, std::move(ev));
     }
 
-    if (!fc_close_non_spoken_slot(ctx_omni, params)) {
-        return false;
-    }
-    if (!fc_close_unit(ctx_omni, params)) {
-        return false;
+    {
+        if (ctx_omni->fc_non_spoken_slot_open.load(std::memory_order_acquire)) {
+            ctx_omni->fc_non_spoken_slot_open = false;
+            const int32_t ns_end = omni::fc::token_id(ctx_omni->fc_token_ids, omni::fc::Sym::AiNonSpokenSlotEnd);
+            if (ns_end < 0) {
+                fc_set_protocol_error(ctx_omni, "unresolved_protocol_token", "unresolved </ai_non_spoken_slot>", false);
+                return false;
+            }
+            close_batch.push_back(ns_end);
+            ctx_omni->fc_history.push_back(ns_end);
+        }
+        const int32_t unit_end = omni::fc::token_id(ctx_omni->fc_token_ids, omni::fc::Sym::UnitEnd);
+        if (unit_end < 0) {
+            fc_set_protocol_error(ctx_omni, "unresolved_protocol_token", "unresolved </unit>", false);
+            return false;
+        }
+        close_batch.push_back(unit_end);
+        ctx_omni->fc_history.push_back(unit_end);
+        if (!fc_sync_history(ctx_omni)) {
+            return false;
+        }
+
+        static const bool defer_close = [] {
+            const char * e = std::getenv("OMNI_DEFER_CLOSE");
+            return !(e && *e && *e == '0');
+        }();
+        DuplexPipeline * dup = ctx_omni->duplex;
+        bool can_defer = defer_close && dup && dup->emb_cache.initialized &&
+                         !o5_window_unit_mode(ctx_omni) &&
+                         ctx_omni->sliding_window_config.mode == "off";
+        if (can_defer) {
+            for (llama_token tid : close_batch) {
+                if (!dup->emb_cache.token_emb.count(tid)) {
+                    can_defer = false;
+                    break;
+                }
+            }
+        }
+        if (can_defer) {
+            for (llama_token tid : close_batch) {
+                dup->deferred_tokens.push_back(tid);
+                ctx_omni->n_past++;
+            }
+        } else if (!close_batch.empty()) {
+            std::vector<int8_t> outputs(close_batch.size(), 0);
+            if (!eval_tokens(ctx_omni, params, close_batch, params->n_batch, &ctx_omni->n_past, false, outputs.data())) {
+                o5_decode_failed(ctx_omni);
+                return false;
+            }
+        }
     }
 
     // an FC unit is complete once </unit> is written (spoken + non-spoken slots)

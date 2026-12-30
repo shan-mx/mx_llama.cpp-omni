@@ -11659,7 +11659,7 @@ std::shared_ptr<t2w_weights> t2w_weights_load_o5(const std::string & encoder_ggu
         if (const char * e = std::getenv("OMNI_VOC_DEVICE"); e && e[0] != '\0') {
             voc_dev = e;
         } else {
-#ifdef GGML_USE_CUDA
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_METAL) || defined(__APPLE__)
             voc_dev = device_token2mel;
 #else
             voc_dev = "cpu";

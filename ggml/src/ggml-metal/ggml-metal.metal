@@ -10420,12 +10420,14 @@ inline void mul_mm_id_tile(
         + args.nb10*iy);
 
 #ifndef GGML_METAL_HAS_TENSOR
-    S0_8x8 ma[4];
-    S1_8x8 mb[2];
+    constexpr short M_TILES = (NR1 <= 16) ? 2 : 4;
+    constexpr short N_TILES = (NR1 <= 8)  ? 1 : 2;
+    S0_8x8 ma[M_TILES];
+    S1_8x8 mb[N_TILES];
 
-    simdgroup_float8x8 mc[8];
+    simdgroup_float8x8 mc[M_TILES * N_TILES];
 
-    for (short i = 0; i < 8; i++){
+    for (short i = 0; i < M_TILES * N_TILES; i++){
         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
 #else
@@ -10484,32 +10486,23 @@ inline void mul_mm_id_tile(
             }
         }
 
-        if (FC_mul_mm_bc_inp) {
-            for (short i = 0; i < 8; ++i) {
+        if ((short)(tiitg / NL1) < NR1) {
+            if (FC_mul_mm_bc_inp) {
+                for (short i = 0; i < 8; ++i) {
+                    const short sx = (tiitg%NL1);
+                    const short sy = (tiitg/NL1)/8;
+                    const short lx = i;
+                    const short ly = (tiitg/NL1)%8;
+                    const short ib = 4*sx + sy;
+                    *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+                }
+            } else {
                 const short sx = (tiitg%NL1);
                 const short sy = (tiitg/NL1)/8;
-
-                const short lx = i;
                 const short ly = (tiitg/NL1)%8;
-              //const short lx = (tiitg/NL1)%8;
-              //const short ly = i;
-
                 const short ib = 4*sx + sy;
-
-                *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
             }
-        } else {
-            const short sx = (tiitg%NL1);
-            const short sy = (tiitg/NL1)/8;
-
-          //const short dx = sx;
-          //const short dy = sy;
-
-            const short ly = (tiitg/NL1)%8;
-
-            const short ib = 4*sx + sy;
-
-            *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
         }
 #else
         // load data and store to threadgroup memory
@@ -10571,26 +10564,26 @@ inline void mul_mm_id_tile(
 
 #ifndef GGML_METAL_HAS_TENSOR
         // load matrices from threadgroup memory and conduct outer products
-        threadgroup const S0 * lsma = (sa + 4*64*(sgitg%2));
-        threadgroup const S1 * lsmb = (sb + 2*64*(sgitg/2));
+        threadgroup const S0 * lsma = (NR1 <= 16) ? (sa + 2*64*sgitg) : (sa + 4*64*(sgitg%2));
+        threadgroup const S1 * lsmb = (NR1 <= 16) ? (sb)              : (sb + 2*64*(sgitg/2));
 
         FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
             simdgroup_barrier(mem_flags::mem_none);
 
-            FOR_UNROLL (short i = 0; i < 4; i++) {
+            FOR_UNROLL (short i = 0; i < M_TILES; i++) {
                 simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
             }
 
             simdgroup_barrier(mem_flags::mem_none);
 
-            FOR_UNROLL (short i = 0; i < 2; i++) {
+            FOR_UNROLL (short i = 0; i < N_TILES; i++) {
                 simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
             }
 
             simdgroup_barrier(mem_flags::mem_none);
 
-            FOR_UNROLL (short i = 0; i < 8; i++){
-                simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
+            FOR_UNROLL (short i = 0; i < M_TILES * N_TILES; i++){
+                simdgroup_multiply_accumulate(mc[i], mb[i/M_TILES], ma[i%M_TILES], mc[i]);
             }
 
             lsma += 8*64;
@@ -10611,10 +10604,16 @@ inline void mul_mm_id_tile(
     auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1));
     cT.store(tC);
 #else
-    threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
-
-    for (short i = 0; i < 8; i++) {
-        simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+    if (NR1 <= 16) {
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 16*sgitg;
+        for (short i = 0; i < M_TILES * N_TILES; i++) {
+            simdgroup_store(mc[i], temp_str + 8*(i%M_TILES) + 8*NR0*(i/M_TILES), NR0, 0, false);
+        }
+    } else {
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+        }
     }
 #endif
 
@@ -10664,6 +10663,17 @@ kernel void kernel_mul_mm_id(
     }
 #ifdef GGML_METAL_HAS_TENSOR
     if ((is_same<block_q, block_q4_K>::value || is_same<block_q, block_q6_K>::value) && remaining <= 16) {
+        mul_mm_id_tile<16, S0, S0_4x4, S0_8x8, S1, S1_2x4, S1_8x8, block_q, nl, dequantize_func, T0, T0_4x4, T1, T1_2x4>(
+            args, src0, src1, hids, dst, shmem, tgpig, tiitg, tiisg, sgitg, remaining);
+        return;
+    }
+#else
+    if (remaining <= 8) {
+        mul_mm_id_tile<8, S0, S0_4x4, S0_8x8, S1, S1_2x4, S1_8x8, block_q, nl, dequantize_func, T0, T0_4x4, T1, T1_2x4>(
+            args, src0, src1, hids, dst, shmem, tgpig, tiitg, tiisg, sgitg, remaining);
+        return;
+    }
+    if (remaining <= 16) {
         mul_mm_id_tile<16, S0, S0_4x4, S0_8x8, S1, S1_2x4, S1_8x8, block_q, nl, dequantize_func, T0, T0_4x4, T1, T1_2x4>(
             args, src0, src1, hids, dst, shmem, tgpig, tiitg, tiisg, sgitg, remaining);
         return;
