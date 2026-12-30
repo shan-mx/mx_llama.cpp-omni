@@ -2652,8 +2652,9 @@ struct Token2WavSession {
   private:
     std::vector<int32_t> pending_;
     std::vector<float>   wave_tmp_;
-    bool                 fc_turn_start_    = false;
-    int                  fc_prefix_tokens_ = 0;
+    bool                 fc_turn_start_         = false;
+    bool                 fc_turn_armed_in_turn_ = false;
+    int                  fc_prefix_tokens_      = 0;
 };
 
 }  // namespace flow

@@ -261,6 +261,7 @@ bool Token2WavSession::begin_turn() {
     }
     pending_.clear();
     wave_tmp_.clear();
+    fc_turn_armed_in_turn_ = false;
     return true;
 }
 
@@ -310,12 +311,21 @@ bool Token2WavSession::feed_unit(const std::vector<int32_t> & tokens, bool force
         }
     }
     pending_.insert(pending_.end(), tokens.begin(), tokens.end());
-    const bool fc_start = fc_turn_start_ && fc_prefix_tokens_ > 0 && force_flush;
+    const bool fc_start = fc_turn_start_ && !fc_turn_armed_in_turn_ && fc_prefix_tokens_ > 0 && force_flush;
     if (fc_start) {
+        fc_turn_armed_in_turn_ = true;
         pending_.insert(pending_.begin(), (size_t) fc_prefix_tokens_, Token2Mel::kPadToken);
         t2w.arm_fc_turn_start();
     }
-    const size_t minimum = (force_flush && !fc_start) ? 10 : (size_t) Token2Mel::kDt;
+    static const int fc_first_min = [] {
+        const char * e = std::getenv("OMNI_T2W_FC_FIRST_MIN");
+        if (!e || !*e) return 10;
+        const int v = std::atoi(e);
+        return v >= 6 ? v : 10;
+    }();
+    const size_t minimum = force_flush
+        ? (fc_start ? (size_t) (fc_first_min + fc_prefix_tokens_) : (size_t) 10)
+        : (size_t) Token2Mel::kDt;
     while (pending_.size() >= minimum) {
         size_t count = std::min<size_t>(Token2Mel::kDt, pending_.size());
         std::vector<float> chunk;

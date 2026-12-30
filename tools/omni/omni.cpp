@@ -2472,6 +2472,8 @@ static void fc_reset_session_state(omni_context * ctx_omni) {
     ctx_omni->fc_unit_index = -1;
     ctx_omni->fc_current_input_id.clear();
     ctx_omni->fc_unit_speaking = false;
+    ctx_omni->fc_turn_active = false;
+    ctx_omni->fc_unit_turn_start = false;
     ctx_omni->fc_unit_tool_events.clear();
     ctx_omni->fc_unit_standalone_event_ids.clear();
     ctx_omni->fc_ns_block = omni_context::FcBlock::None;
@@ -8982,6 +8984,7 @@ void tts_thread_func_duplex_o5(struct omni_context * ctx_omni, common_params * p
 
         std::vector<int> tokens;
         std::vector<int32_t> packet;
+        bool sent_early_first = false;
         if (ok && prefill_with_emb_tts(ctx_omni, params, cond.data(), n_cond, params->n_batch, &n_past_tts)) {
             std::vector<float> logits(num_audio_tokens);
             const float temperature = ctx_omni->tts_temperature > 0.0f ? ctx_omni->tts_temperature : 1.0f;
@@ -9008,9 +9011,17 @@ void tts_thread_func_duplex_o5(struct omni_context * ctx_omni, common_params * p
                 if (idx == eos_idx || t == max_new - 1) break;
                 tokens.push_back(idx);
                 packet.push_back(idx);
-                // Only the first unit may force a short window. Continuing units
-                // can start a full window while the Talker samples the suffix.
-                if (!turn_start && packet.size() == omni::flow::Token2Mel::kPreLookahead) {
+                static const int fc_first_chunk = [] {
+                    const char * e = std::getenv("OMNI_TTS_FC_FIRST_CHUNK");
+                    if (!e || !*e) return 10;
+                    return std::atoi(e);
+                }();
+                if (turn_start && !sent_early_first && ctx_omni->fc_mode && fc_first_chunk > 0 &&
+                    !end_of_turn && (int) packet.size() == fc_first_chunk) {
+                    push_t2w(std::move(packet), false, false, 1, item->round_idx);
+                    packet.clear();
+                    sent_early_first = true;
+                } else if (!turn_start && packet.size() == omni::flow::Token2Mel::kPreLookahead) {
                     // Keep final chunks and their tails in the same callback.
                     push_t2w(std::move(packet), false, false, end_of_turn ? 0 : 2, item->round_idx);
                     packet.clear();
@@ -9062,7 +9073,7 @@ void tts_thread_func_duplex_o5(struct omni_context * ctx_omni, common_params * p
         const int combined = first_pending + int(tokens.size());
         const bool retry = retry_first && first_pending >= 0 && !turn_start && !end_of_turn && ok &&
                            combined >= 10 && combined < omni::flow::Token2Mel::kDt;
-        first_pending = turn_start && !end_of_turn && ok && tokens.size() < 10 ? int(tokens.size()) : -1;
+        first_pending = (turn_start && !sent_early_first && !end_of_turn && ok && tokens.size() < 10) ? int(tokens.size()) : -1;
         if (retry) print_with_timestamp("[speech] retry_first unit=%d\n", unit_idx);
         push_t2w(std::move(packet), end_of_turn, !end_of_turn, (turn_start || retry) ? 1 : 0, item->round_idx, retry);
         {
@@ -11637,7 +11648,18 @@ static void t2w_thread_func_o5(omni_context * ctx) {
                 const char * s = std::getenv("OMNI_O5_EAGER_PCM");
                 return s && std::strcmp(s, "1") == 0;
             }();
-            if (!boundary && !pcm_sent && event->flush_mode == 2 && eager_pcm &&
+            if (ctx->fc_mode && !ctx->duplex_unit_cb && ctx->audio_output_cb && !pcm.empty() && !ctx->break_event.load()) {
+                ctx->audio_retry_start = event->retry_start;
+                ctx->audio_output_unit_index.store(event->unit_index);
+                ctx->audio_output_cb(pcm.data(), pcm.size(), 24000, event->is_final);
+                ctx->audio_retry_start = false;
+                {
+                    std::lock_guard<std::mutex> plk(info.pcm_emit_mtx);
+                    info.pcm_emit_seq.fetch_add(1, std::memory_order_release);
+                }
+                info.pcm_emit_cv.notify_all();
+                pcm_sent = true;
+            } else if (!boundary && !pcm_sent && event->flush_mode == 2 && eager_pcm &&
                 !ctx->fc_mode && !ctx->duplex_unit_cb &&
                 ctx->audio_output_cb && unit_pcm.size() == 24000) {
                 ctx->audio_output_unit_index.store(event->unit_index);
@@ -11651,7 +11673,7 @@ static void t2w_thread_func_o5(omni_context * ctx) {
                 }
                 if (ctx->duplex_unit_cb) {
                     ctx->duplex_unit_cb(event->round_idx, unit_pcm, event->is_final);
-                } else if (!pcm_sent && ctx->audio_output_cb && (!unit_pcm.empty() || event->is_final) && !ctx->break_event.load()) {
+                } else if (!ctx->fc_mode && !pcm_sent && ctx->audio_output_cb && (!unit_pcm.empty() || event->is_final) && !ctx->break_event.load()) {
                     if (std::getenv("OMNI_SPEECH_BENCH")) {
                         uint64_t h = 14695981039346656037ULL;
                         size_t first = 0;
@@ -13436,6 +13458,36 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
     }
     ctx_omni->fc_unit_speaking = is_speaking || pad;
 
+    std::string text;
+    for (int32_t t : text_ids) {
+        text += common_token_to_piece(ctx_omni->ctx_llama, t, false);
+    }
+
+    // Wake TTS Talker before running tail_batch so Talker + T2W start immediately.
+    bool tts_enqueued = false;
+    ctx_omni->fc_unit_turn_start = false;
+    if (want_audio && ctx_omni->tts_thread_info && !is_listen && !tts_ids.empty()) {
+        ctx_omni->fc_unit_turn_start = !ctx_omni->fc_turn_active;
+        ctx_omni->fc_turn_active = !turn_eos;
+        ctx_omni->fc_unit_pcm_seq_before = ctx_omni->t2w_thread_info
+            ? ctx_omni->t2w_thread_info->pcm_emit_seq.load(std::memory_order_acquire) : 0;
+        auto out = std::make_unique<LLMOut>();
+        out->audio_generation = audio_generation;
+        out->text           = text;
+        out->round_idx      = round_idx;
+        out->llm_finish     = true;
+        out->debug_dir      = debug_dir;
+        out->n_embd         = n_embd;
+        out->is_listen      = false;
+        out->is_end_of_turn = turn_eos;
+        out->token_ids      = std::move(tts_ids);
+        out->hidden_states  = std::move(tts_hidden);
+        enqueue_tts(ctx_omni, std::move(out));
+        tts_enqueued = true;
+    } else if (turn_eos) {
+        ctx_omni->fc_turn_active = false;
+    }
+
     {
         const llama_token spoken_end = duplex_take_spoken_slot_end(ctx_omni);
         if (spoken_end >= 0) {
@@ -13470,11 +13522,6 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
         }
     }
 
-    std::string text;
-    for (int32_t t : text_ids) {
-        text += common_token_to_piece(ctx_omni->ctx_llama, t, false);
-    }
-
     ctx_omni->ended_with_listen     = is_listen;
     ctx_omni->slide_last_was_listen = is_listen;
     {
@@ -13506,7 +13553,7 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
     ev.full_text = text;
     fc_emit(ctx_omni, std::move(ev));
 
-    if (want_audio && ctx_omni->tts_thread_info) {
+    if (!tts_enqueued && want_audio && ctx_omni->tts_thread_info) {
         auto out = std::make_unique<LLMOut>();
         out->audio_generation = audio_generation;
         out->text           = text;
@@ -13744,6 +13791,22 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
             ctx_omni->fc_token_ids, id,
             [ctx_omni](int32_t t) { return fc_symbol_is_ordinary(ctx_omni, t); });
         const bool is_ns_term = (symbol == omni::fc::Sym::NoAction || symbol == omni::fc::Sym::NonSpokenEos);
+        if (used == 0 && !is_ns_term && ctx_omni->fc_unit_turn_start && ctx_omni->t2w_thread_info) {
+            static const int first_audio_wait_ms = [] {
+                const char * e = std::getenv("OMNI_FC_FIRST_AUDIO_WAIT_MS");
+                if (!e || !*e) return 140;
+                return std::atoi(e);
+            }();
+            if (first_audio_wait_ms > 0) {
+                auto & t2w_info = *ctx_omni->t2w_thread_info;
+                const uint64_t target = ctx_omni->fc_unit_pcm_seq_before;
+                std::unique_lock<std::mutex> plk(t2w_info.pcm_emit_mtx);
+                t2w_info.pcm_emit_cv.wait_for(plk, std::chrono::milliseconds(first_audio_wait_ms), [&] {
+                    return t2w_info.pcm_emit_seq.load(std::memory_order_acquire) > target ||
+                           ctx_omni->break_event.load() || ctx_omni->session_stop_event.load();
+                });
+            }
+        }
         if (is_ns_term) {
             close_batch.push_back(id);
         } else if (!eval_id(ctx_omni, params, id, &ctx_omni->n_past)) {

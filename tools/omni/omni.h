@@ -117,6 +117,9 @@ struct T2WThreadInfo {
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point end;
     std::atomic<bool> processing{false};
+    std::atomic<uint64_t> pcm_emit_seq{0};
+    std::mutex pcm_emit_mtx;
+    std::condition_variable pcm_emit_cv;
 
     T2WThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
 };
@@ -955,6 +958,9 @@ struct omni_context {
     int fc_unit_decode_start_pos = 0;
     std::string fc_current_input_id;
     bool fc_unit_speaking = false;
+    bool fc_turn_active = false;
+    bool fc_unit_turn_start = false;
+    uint64_t fc_unit_pcm_seq_before = 0;
     std::vector<omni::fc::FcProcessedToolEvent> fc_unit_tool_events;
     std::vector<std::string> fc_unit_standalone_event_ids;
 
