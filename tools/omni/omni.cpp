@@ -9013,14 +9013,30 @@ void tts_thread_func_duplex_o5(struct omni_context * ctx_omni, common_params * p
                 packet.push_back(idx);
                 static const int fc_first_chunk = [] {
                     const char * e = std::getenv("OMNI_TTS_FC_FIRST_CHUNK");
-                    if (!e || !*e) return 10;
+                    if (!e || !*e) return 8;
                     return std::atoi(e);
                 }();
                 if (turn_start && !sent_early_first && ctx_omni->fc_mode && fc_first_chunk > 0 &&
                     !end_of_turn && (int) packet.size() == fc_first_chunk) {
+                    const uint64_t seq_before = ctx_omni->t2w_thread_info
+                        ? ctx_omni->t2w_thread_info->pcm_emit_seq.load(std::memory_order_acquire) : 0;
                     push_t2w(std::move(packet), false, false, 1, item->round_idx);
                     packet.clear();
                     sent_early_first = true;
+                    static const int tts_first_yield_ms = [] {
+                        const char * e = std::getenv("OMNI_TTS_FIRST_AUDIO_YIELD_MS");
+                        if (!e || !*e) return 100;
+                        return std::atoi(e);
+                    }();
+                    if (tts_first_yield_ms > 0 && ctx_omni->t2w_thread_info && !ctx_omni->duplex_unit_cb) {
+                        auto & t2w_info = *ctx_omni->t2w_thread_info;
+                        std::unique_lock<std::mutex> plk(t2w_info.pcm_emit_mtx);
+                        t2w_info.pcm_emit_cv.wait_for(plk, std::chrono::milliseconds(tts_first_yield_ms), [&] {
+                            return t2w_info.pcm_emit_seq.load(std::memory_order_acquire) > seq_before ||
+                                   ctx_omni->break_event.load() || ctx_omni->session_stop_event.load() ||
+                                   generation != ctx_omni->tts_thread_info->audio_generation.load();
+                        });
+                    }
                 } else if (!turn_start && packet.size() == omni::flow::Token2Mel::kPreLookahead) {
                     // Keep final chunks and their tails in the same callback.
                     push_t2w(std::move(packet), false, false, end_of_turn ? 0 : 2, item->round_idx);
@@ -13214,42 +13230,88 @@ static llama_token duplex_sample_fc_o5(struct omni_context * ctx_omni, common_pa
                                        const omni::fc::StepOptions & options) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)));
     const float * logits_in = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
-    std::vector<float> lg(logits_in, logits_in + n_vocab);
     const float NEG_INF = -std::numeric_limits<float>::infinity();
-    auto softmax = [&](const std::vector<float> & x, std::vector<float> & out) {
-        float mx = NEG_INF;
-        for (float v : x) mx = std::max(mx, v);
-        out.resize(x.size());
-        for (size_t i = 0; i < x.size(); i++) out[i] = x[i] == NEG_INF ? 0.0f : std::exp(x[i] - mx);
-    };
-    auto argmax = [&](const std::vector<float> & x) {
-        return (llama_token) (std::max_element(x.begin(), x.end()) - x.begin());
-    };
+    const auto & sp = params->sampling;
+    const bool greedy = ctx_omni->fc_greedy || sp.temp <= 0.0f;
+
+    // Fast path when only a handful of protocol tokens are allowed (no 248k copy).
+    if (ctx_omni->fc_constrained_decoding) {
+        const omni::fc::MaskSpec mask = omni::fc::mask_spec(ctx_omni->fc_token_ids, options);
+        if (!mask.allow_ordinary) {
+            llama_token id = 0;
+            if (greedy) {
+                float best = NEG_INF;
+                for (int32_t tok : mask.allowed_ids) {
+                    if (tok >= 0 && tok < n_vocab && (logits_in[tok] > best || (best == NEG_INF && id == 0))) {
+                        best = logits_in[tok];
+                        id = (llama_token) tok;
+                    }
+                }
+                // Match std::max_element tie-breaking (lowest index wins)
+                for (int32_t tok : mask.allowed_ids) {
+                    if (tok >= 0 && tok < n_vocab && logits_in[tok] == best && tok < id) {
+                        id = (llama_token) tok;
+                    }
+                }
+            } else {
+                const float temp = std::max(sp.temp, 1e-5f);
+                std::vector<int32_t> allowed = mask.allowed_ids;
+                std::sort(allowed.begin(), allowed.end());
+                allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
+                std::vector<int> cand;
+                std::vector<float> cl;
+                float mx = NEG_INF;
+                for (int32_t tok : allowed) {
+                    if (tok >= 0 && tok < n_vocab) {
+                        float v = logits_in[tok] / temp;
+                        cand.push_back(tok);
+                        cl.push_back(v);
+                        if (v > mx) mx = v;
+                    }
+                }
+                std::vector<float> probs(cl.size());
+                for (size_t i = 0; i < cl.size(); ++i) probs[i] = std::exp(cl[i] - mx);
+                id = cand[omni::o5_sampling::multinomial(probs, ctx_omni->duplex_rng)];
+            }
+            ctx_omni->duplex_generated_tokens.push_back(id);
+            return id;
+        }
+    }
+
+    // Ordinary tokens allowed: reuse thread-local scratch buffer to avoid 1MB alloc/free per token.
+    static thread_local std::vector<float> lg;
+    lg.assign(logits_in, logits_in + n_vocab);
 
     if (ctx_omni->fc_constrained_decoding) {
         const omni::fc::MaskSpec mask = omni::fc::mask_spec(ctx_omni->fc_token_ids, options);
         omni::fc::apply_logit_mask(lg.data(), n_vocab, mask, ctx_omni->fc_control_ids);
     }
 
-    const auto & sp = params->sampling;
-    const bool greedy = ctx_omni->fc_greedy || sp.temp <= 0.0f;
     llama_token id;
     if (greedy) {
-        id = argmax(lg);
+        id = (llama_token) (std::max_element(lg.begin(), lg.end()) - lg.begin());
     } else {
         const float temp = std::max(sp.temp, 1e-5f);
+        const float inv_temp = 1.0f / temp;
+        float mx = NEG_INF;
+        for (int i = 0; i < n_vocab; ++i) {
+            if (lg[i] > mx) mx = lg[i];
+        }
+        const float mx_scaled = mx * inv_temp;
         std::vector<int> cand;
-        std::vector<float> cl;
-        cand.reserve(n_vocab);
-        cl.reserve(n_vocab);
-        for (int i = 0; i < n_vocab; i++) {
-            if (lg[i] != NEG_INF) {
-                cand.push_back(i);
-                cl.push_back(lg[i] / temp);
+        std::vector<float> probs;
+        cand.reserve(256);
+        probs.reserve(256);
+        for (int i = 0; i < n_vocab; ++i) {
+            const float v = lg[i];
+            if (v != NEG_INF) {
+                const float d = v * inv_temp - mx_scaled;
+                if (d > -20.0f) {
+                    cand.push_back(i);
+                    probs.push_back(std::exp(d));
+                }
             }
         }
-        std::vector<float> probs;
-        softmax(cl, probs);
         id = cand[omni::o5_sampling::multinomial(probs, ctx_omni->duplex_rng)];
     }
     ctx_omni->duplex_generated_tokens.push_back(id);
@@ -13484,6 +13546,22 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
         out->hidden_states  = std::move(tts_hidden);
         enqueue_tts(ctx_omni, std::move(out));
         tts_enqueued = true;
+        if (ctx_omni->fc_unit_turn_start && ctx_omni->t2w_thread_info && !ctx_omni->duplex_unit_cb) {
+            static const int turn_start_yield_ms = [] {
+                const char * e = std::getenv("OMNI_FC_TURN_START_YIELD_MS");
+                if (!e || !*e) return 160;
+                return std::atoi(e);
+            }();
+            if (turn_start_yield_ms > 0) {
+                auto & t2w_info = *ctx_omni->t2w_thread_info;
+                const uint64_t target = ctx_omni->fc_unit_pcm_seq_before;
+                std::unique_lock<std::mutex> plk(t2w_info.pcm_emit_mtx);
+                t2w_info.pcm_emit_cv.wait_for(plk, std::chrono::milliseconds(turn_start_yield_ms), [&] {
+                    return t2w_info.pcm_emit_seq.load(std::memory_order_acquire) > target ||
+                           ctx_omni->break_event.load() || ctx_omni->session_stop_event.load();
+                });
+            }
+        }
     } else if (turn_eos) {
         ctx_omni->fc_turn_active = false;
     }

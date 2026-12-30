@@ -319,9 +319,9 @@ bool Token2WavSession::feed_unit(const std::vector<int32_t> & tokens, bool force
     }
     static const int fc_first_min = [] {
         const char * e = std::getenv("OMNI_T2W_FC_FIRST_MIN");
-        if (!e || !*e) return 10;
+        if (!e || !*e) return 8;
         const int v = std::atoi(e);
-        return v >= 6 ? v : 10;
+        return v >= 6 ? v : 8;
     }();
     const size_t minimum = force_flush
         ? (fc_start ? (size_t) (fc_first_min + fc_prefix_tokens_) : (size_t) 10)

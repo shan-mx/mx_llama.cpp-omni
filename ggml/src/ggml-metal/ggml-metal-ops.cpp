@@ -2808,7 +2808,10 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     // to the matrix-vector kernel
     // ne20 = n_used_experts
     // ne21 = n_rows (batch size)
-    const int ne21_mm_id_min = 32;
+    static const int ne21_mm_id_min = []() {
+        const char * env = getenv("GGML_METAL_MM_ID_MIN");
+        return env ? atoi(env) : 16;
+    }();
 
     if (props_dev->has_simdgroup_mm && ne00 >= 64 && (ne21 >= ne21_mm_id_min)) {
         // some Metal matrix data types require aligned pointers
