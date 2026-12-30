@@ -115,13 +115,21 @@ static bool ensure_omni_model_paths_from_llm(common_params & params) {
     return true;
 }
 
+static int64_t omni_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct omni_server_state {
-    explicit omni_server_state(std::string root) : temp_root(std::move(root)) {}
+    explicit omni_server_state(std::string root)
+        : temp_root(std::move(root)), last_activity_ms(omni_now_ms()) {}
 
     omni_context * octx = nullptr;    // WS backend uses this as shared_octx
     std::mutex octx_mutex;            // protects omni_context lifecycle + prefill/decode entry
     SessionManager session_mgr;       // WS backend session management
     std::string temp_root;            // process-owned WS output root
+    std::atomic<int> active_ws_handlers{0};
+    std::atomic<int64_t> last_activity_ms{0};
 };
 
 int main(int argc, char ** argv) {
@@ -582,6 +590,17 @@ int main(int argc, char ** argv) {
     // Backend Protocol (WebSocket + HTTP unary)
     //
     svr.WebSocket("/backend", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
+        struct WsActivityGuard {
+            omni_server_state & st;
+            explicit WsActivityGuard(omni_server_state & s) : st(s) {
+                st.active_ws_handlers.fetch_add(1, std::memory_order_acq_rel);
+                st.last_activity_ms.store(omni_now_ms(), std::memory_order_release);
+            }
+            ~WsActivityGuard() {
+                st.last_activity_ms.store(omni_now_ms(), std::memory_order_release);
+                st.active_ws_handlers.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } guard(state);
         handle_ws_backend(ws, state.session_mgr, params,
                           /*model*/nullptr, /*ctx*/nullptr,
                           state.octx, state.octx_mutex, state.temp_root);
@@ -638,6 +657,15 @@ int main(int argc, char ** argv) {
         res_ok(res, resp);
     });
 
+    // Resolve idle unload timeout: OMNI_IDLE_UNLOAD_SECONDS overrides --sleep-idle-seconds
+    int idle_unload_seconds = params.sleep_idle_seconds;
+    if (const char * env_idle = std::getenv("OMNI_IDLE_UNLOAD_SECONDS"); env_idle && *env_idle) {
+        idle_unload_seconds = std::atoi(env_idle);
+    }
+    if (idle_unload_seconds > 0) {
+        LOG_INF("Omni idle unload enabled: %d seconds\n", idle_unload_seconds);
+    }
+
     // start server
     std::atomic<bool> shutdown_watcher_done{false};
     std::thread shutdown_watcher([&]() {
@@ -648,6 +676,25 @@ int main(int argc, char ** argv) {
                 state.session_mgr.request_shutdown();
                 svr.stop();
                 return;
+            }
+            if (idle_unload_seconds > 0 &&
+                state.active_ws_handlers.load(std::memory_order_acquire) == 0 &&
+                !state.session_mgr.has_active()) {
+                const int64_t idle_ms = omni_now_ms() - state.last_activity_ms.load(std::memory_order_acquire);
+                if (idle_ms >= static_cast<int64_t>(idle_unload_seconds) * 1000LL) {
+                    std::unique_lock<std::mutex> lk(state.octx_mutex, std::try_to_lock);
+                    if (lk.owns_lock() &&
+                        state.octx != nullptr &&
+                        state.active_ws_handlers.load(std::memory_order_acquire) == 0 &&
+                        !state.session_mgr.has_active() &&
+                        (omni_now_ms() - state.last_activity_ms.load(std::memory_order_acquire)) >=
+                            static_cast<int64_t>(idle_unload_seconds) * 1000LL) {
+                        LOG_INF("Omni idle unload: freeing models after %lld ms idle\n", (long long) idle_ms);
+                        omni_free(state.octx);
+                        state.octx = nullptr;
+                        LOG_INF("Omni idle unload: models freed\n");
+                    }
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
